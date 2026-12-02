@@ -297,6 +297,7 @@ mthreads = [
 ]
 
 thead = [
+    "deep-gemm @ https://pkg.flytiger-eco.com/artifactory/pypi_generic/deep_gemm/1.1.0+v0.1.0.ppu2.2.0/deep_gemm-1.1.0+cu130torch2.10.0ubuntu2404oe-cp312-cp312-linux_x86_64.whl#sha256=aede1a4f44b1e9273d2562fd217bf7743087dc817f8e9b92abb9a9cb6d905d37",
     "scikit-learn>=1.4,<2.0",
     "xgboost==3.2.0; python_version < '3.12'",
     "xgboost==3.3.0; python_version >= '3.12'",
