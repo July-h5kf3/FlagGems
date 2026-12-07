@@ -1,2 +1,2 @@
-# In ./CLAUDE.md
+# In ./GEMINI.md
 @AGENTS.md
