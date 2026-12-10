@@ -131,12 +131,13 @@ def layer_norm(input, normalized_shape, weight=None, bias=None, eps=1e-5):
     N = math.prod(normalized_shape)
     M = input.numel() // N
 
-    is_fixed_stream = N == 16384 and input.dtype in (
+    is_fixed_stream = N > 4096 and input.dtype in (
         torch.float16,
         torch.bfloat16,
         torch.float32,
     )
-    # Keep the common streaming dispatch outside the measured fixed-width path.
+    # Keep the common streaming dispatch outside the Ascend 2048-element Welford
+    # path (the common autotuner includes TILE_N=8192, which overflows 910B UB).
     if N > 4096 and not is_fixed_stream:
         return common_layer_norm(input, normalized_shape, weight, bias, eps)
 

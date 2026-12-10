@@ -299,51 +299,34 @@ def _row_select(
         for row in range(ext.program_id(0), M, C):
             scale = tl.load(S + row).to(tl.float32)
             flip = (scale < 0) ^ (not DESC)
-            keybuf = dsa.alloc((N,), tl.float16, dsa.ascend.UB)
             if N == CHUNK:
                 raw = tl.load(Q + row * N + cc).to(tl.int8, bitcast=True).to(tl.float16)
-                keypart = tl.where(raw < 0, -raw - 1, raw + 128).to(tl.float16)
+                key = tl.where(raw < 0, -raw - 1, raw + 128).to(tl.float16)
                 if flip:
-                    keypart = (255 - keypart).to(tl.float16)
+                    key = (255 - key).to(tl.float16)
             else:
-                for part in range(N // CHUNK):
+                key = dsa.to_tensor(dsa.alloc((N,), tl.float16, dsa.ascend.UB))
+                for part in tl.static_range(N // CHUNK):
                     raw = (
-                        tl.load(Q + row * N + part.to(tl.int32) * CHUNK + cc)
+                        tl.load(Q + row * N + part * CHUNK + cc)
                         .to(tl.int8, bitcast=True)
                         .to(tl.float16)
                     )
                     keypart = tl.where(raw < 0, -raw - 1, raw + 128).to(tl.float16)
                     if flip:
                         keypart = (255 - keypart).to(tl.float16)
-                    dest = dsa.subview(
-                        keybuf, [part.to(tl.int32) * CHUNK], [CHUNK], [1]
-                    )
-                    dsa.to_buffer(keypart, bind_buffer=dest)
-            if N == CHUNK:
-                key = keypart
-            else:
-                key = dsa.to_tensor(keybuf)
+                    # Assemble chunks via static-offset insert_slice rather than
+                    # dsa.to_buffer, whose MLIR-22 bufferization.to_buffer op is
+                    # rejected by CANN 9.2.1 bishengir-opt.
+                    key = dsa.insert_slice(key, keypart, [part * CHUNK], [CHUNK], [1])
             lo = 0
             hi = 255
             for step in range(8):
                 mid = (lo + hi + 1) // 2
-                count = 0
-                for half in range(N // SCAN):
-                    if N == CHUNK:
-                        kh = key
-                    else:
-                        kh = dsa.to_tensor(
-                            dsa.subview(keybuf, [half.to(tl.int32) * SCAN], [SCAN], [1])
-                        )
-                    _, nh = _compact(kh, kh, mid, 0, SCAN)
-                    count += nh
-                enough = count >= K
+                _, nh = _compact(key, key, mid, 0, SCAN)
+                enough = nh >= K
                 lo = tl.where(enough, mid, lo)
                 hi = tl.where(enough, hi, mid - 1)
-            if N == CHUNK:
-                key = keypart
-            else:
-                key = dsa.to_tensor(keybuf)
             gt = al.custom(
                 "compare_scalar",
                 key,

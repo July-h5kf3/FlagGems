@@ -52,7 +52,7 @@ def mm_int8_vector_loop(
     FLOAT_PARTIAL: tl.constexpr,
 ):
     pid = tl.program_id(0)
-    columns: tl.constexpr = tl.cdiv(N, BN)
+    columns: tl.constexpr = (N + BN - 1) // BN
     row = pid // columns
     col = (pid % columns) * BN + tl.arange(0, BN)
     kk = tl.arange(0, BK)
@@ -110,7 +110,7 @@ def mm_int8_vector_full(
     BK: tl.constexpr,
 ):
     pid = tl.program_id(0)
-    tiles: tl.constexpr = tl.cdiv(N, BN)
+    tiles: tl.constexpr = (N + BN - 1) // BN
     row = pid // tiles
     col = pid % tiles * BN + tl.arange(0, BN)
     kk = tl.arange(0, BK)
@@ -156,8 +156,8 @@ def direct_mm_kernel(
     SCALED: tl.constexpr,
 ):
     pid = ext.program_id(0)
-    grid_m: tl.constexpr = tl.cdiv(M, BM)
-    grid_n: tl.constexpr = tl.cdiv(N, BN)
+    grid_m: tl.constexpr = (M + BM - 1) // BM
+    grid_n: tl.constexpr = (N + BN - 1) // BN
     tiles: tl.constexpr = grid_m * grid_n
     quotient = tiles // CORES
     remainder = tiles % CORES

@@ -59,6 +59,20 @@ _VIEW_CONSTRUCTORS = (
 )
 
 
+def _has_view_constructors(module) -> bool:
+    try:
+        _ = (
+            module.make_partition_view,
+            module.make_strided_view,
+            module.make_gather_scatter_view,
+        )
+    except (AttributeError, RuntimeError):
+        # FlagTree 3.6 raises RuntimeError instead of AttributeError when an
+        # optional TLE API is not provided by the active Triton backend.
+        return False
+    return True
+
+
 def _has_tile_transfer() -> bool:
     """Check for tile_load/tile_store and the Ascend UB address space.
 
@@ -71,7 +85,7 @@ def _has_tile_transfer() -> bool:
     try:
         from triton.experimental.tle import tile_load, tile_store  # noqa: F401
         from triton.experimental.tle.language.dsa.ascend import UB  # noqa: F401
-    except ImportError:
+    except (ImportError, RuntimeError):
         return False
     return True
 
@@ -79,7 +93,7 @@ def _has_tile_transfer() -> bool:
 HAS_TENSORVIEW = bool(
     IS_ASCEND
     and tle is not None
-    and all(hasattr(tle, name) for name in _VIEW_CONSTRUCTORS)
+    and _has_view_constructors(tle)
     and _has_tile_transfer()
 )
 

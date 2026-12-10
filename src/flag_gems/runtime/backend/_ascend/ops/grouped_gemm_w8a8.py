@@ -68,7 +68,7 @@ def grouped_gemm_int8_kernel(
     BLOCK_K: tl.constexpr,
     ALIGNED: tl.constexpr,
 ):
-    tiles_n: tl.constexpr = tl.cdiv(N, BLOCK_N)
+    tiles_n: tl.constexpr = (N + BLOCK_N - 1) // BLOCK_N
     if ROW_MODE:
         total_tiles = M * tiles_n
     else:
@@ -98,7 +98,6 @@ def grouped_gemm_int8_kernel(
                 activation = tl.load(
                     A + rows[:, None] * K + offsets_k[None, :],
                     rows[:, None] < row_end,
-                    care_padding=False,
                 )
                 weight = tl.load(
                     B

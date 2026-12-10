@@ -67,7 +67,7 @@ def has_tle_device_mesh() -> bool:
         import triton.experimental.tle.language as tle_exp
 
         return hasattr(tle_exp, "device_mesh")
-    except ImportError:
+    except (ImportError, RuntimeError):
         return False
 
 

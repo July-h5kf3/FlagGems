@@ -163,8 +163,8 @@ def bmm_split_k_kernel(
 ):
     pid = tl.program_id(0)
     batch = tl.program_id(1).to(tl.int64)
-    grid_m: tl.constexpr = tl.cdiv(M, BM)
-    grid_n: tl.constexpr = tl.cdiv(N, BN)
+    grid_m: tl.constexpr = (M + BM - 1) // BM
+    grid_n: tl.constexpr = (N + BN - 1) // BN
     tiles: tl.constexpr = grid_m * grid_n
     work_items: tl.constexpr = tiles * SPLIT_K
     quotient = work_items // CORES
