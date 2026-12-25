@@ -72,7 +72,6 @@ B_CACHE_POLICY = tl.constexpr(
 logger = logging.getLogger(__name__)
 CONSUMER_WARPS = 8
 PRODUCER_WARPS = 4
-LARGE_M_CONSUMER_WARPS = 16
 LARGE_M_LLC_OPTIONS = (
     "-mtgpu-opt-level=1 -mtgpu-use-fast-fdiv32"
     " -mtgpu-tiny-offset-hint=1 -mtgpu-enable-const-calc=1"
@@ -296,10 +295,12 @@ def _grouped_fp8_256_decode(
     BN: tl.constexpr,
     M_GRP: tl.constexpr,
     N_GRP: tl.constexpr,
+    M_FAST: tl.constexpr,
 ):
-    # Walk macro-blocks of M_GRP row-tiles in N-strips of N_GRP columns with
-    # alternating M direction across strips (N-fastest inside each strip).
-    columns: tl.constexpr = N // BN
+    # Walk macro-blocks of M_GRP row-tiles across N-strips of N_GRP columns.
+    # Small M_GRP (1..4) uses M-fastest order so adjacent SMs share B columns;
+    # large M_GRP (>=8) uses N-fastest snake order to maximize both A/B L2 reuse.
+    columns: tl.constexpr = tl.cdiv(N, BN)
     macro: tl.constexpr = M_GRP * columns
     mg = task // macro
     in_mg = task % macro
@@ -308,14 +309,23 @@ def _grouped_fp8_256_decode(
     ng_span = m_cnt * N_GRP
     ng = in_mg // ng_span
     in_ng = in_mg % ng_span
-    m_loc = in_ng // N_GRP
-    n_loc = in_ng % N_GRP
-    m_loc = tl.where((ng & 1) == 1, m_cnt - 1 - m_loc, m_loc)
+    if columns % N_GRP != 0:
+        n_cnt = tl.minimum(N_GRP, columns - ng * N_GRP)
+    else:
+        n_cnt = N_GRP
+    if M_FAST:
+        n_loc = in_ng // m_cnt
+        m_loc = in_ng % m_cnt
+        n_loc = tl.where((mg & 1) == 1, n_cnt - 1 - n_loc, n_loc)
+    else:
+        m_loc = in_ng // n_cnt
+        n_loc = in_ng % n_cnt
+        m_loc = tl.where((ng & 1) == 1, m_cnt - 1 - m_loc, m_loc)
     tile = m_first + m_loc
     pn = ng * N_GRP + n_loc
     word = tl.load(Tasks + tile)
-    expert = word >> 16
-    pm = word & 65535
+    expert = word >> 20
+    pm = word & 0xFFFFF
     return pm, pn, expert
 
 
@@ -334,15 +344,17 @@ def _grouped_fp8_256_producer(
     BN: tl.constexpr,
     M_GRP: tl.constexpr,
     N_GRP: tl.constexpr,
+    M_FAST: tl.constexpr,
 ):
     pid = tl.program_id(0)
     num_m = tl.load(Tasks + TILES)
-    total = num_m * (N // BN)
+    columns: tl.constexpr = tl.cdiv(N, BN)
+    total = num_m * columns
     steps: tl.constexpr = K // 128
     k_idx = 0
     for task in tl.range(pid, total, PROGRAMS, num_stages=1):
         pm, pn, expert = _grouped_fp8_256_decode(
-            Tasks, task, num_m, N, BN, M_GRP, N_GRP
+            Tasks, task, num_m, N, BN, M_GRP, N_GRP, M_FAST
         )
         tme_pm = tl.minimum(pm, M - BM)
         b_row = expert * N + pn * BN
@@ -372,6 +384,7 @@ def _grouped_fp8_256_prep(
     BM_TASK: tl.constexpr,
     BLOCK_E: tl.constexpr,
     NB: tl.constexpr,
+    NB_PAD: tl.constexpr,
     STEPS: tl.constexpr,
     SAM: tl.constexpr,
     SAK: tl.constexpr,
@@ -381,11 +394,12 @@ def _grouped_fp8_256_prep(
     BM_PREP: tl.constexpr,
     BK_CHUNK: tl.constexpr,
 ):
-    # Fused metadata + precomputed scale-ratio preparation for the 256x256 path:
+    # Fused metadata + precomputed scale-ratio preparation for SQMMA paths:
     # - SA_R[k, row] = safe(SA[row, k]) / safe(SA[row, k+1]) for k < STEPS - 1
     # - SA_R[STEPS - 1, row] = safe(SA[row, STEPS - 1]) (epilogue scale)
     # Transposing SA into [STEPS, M] makes K-loop scale loads 100% coalesced and
     # removes all 6 per-step RCP/clamp operations from the main SQMMA loop.
+    # Padding SB_R to NB_PAD = 2 * ceil(N / 256) avoids tail branches in K-loop.
     pid = tl.program_id(0)
     if pid < SA_CTAS:
         rows = pid * BM_PREP + tl.arange(0, BM_PREP)
@@ -414,25 +428,27 @@ def _grouped_fp8_256_prep(
         length = tl.load(Counts + expert)
         tile = tl.sum(tl.cdiv(counts, BM_TASK), 0)
         nt = tl.cdiv(length, BM_TASK)
+        # Pack row start (< 2^20) and expert ID (< 2048) into nonnegative int32.
         for chunk in range(tl.cdiv(nt, 64)):
             i = chunk * 64 + tl.arange(0, 64)
             pos = first + i * BM_TASK
-            tl.store(Tasks + tile + i, pos | (expert << 16), i < nt)
+            tl.store(Tasks + tile + i, pos | (expert << 20), i < nt)
         if expert == E - 1:
             tl.store(Tasks + TILES, tile + nt)
-        for n0 in range(tl.cdiv(NB, 64)):
+        for n0 in range(tl.cdiv(NB_PAD, 64)):
             ns = n0 * 64 + tl.arange(0, 64)
-            nmask = ns < NB
+            nmask_out = ns < NB_PAD
+            nmask_in = ns < NB
             b_in = expert * SBE + ns * SBN
-            b_out = expert * STEPS * NB + ns
-            prev_b = tl.load(SB + b_in, nmask, 1.0)
+            b_out = expert * STEPS * NB_PAD + ns
+            prev_b = tl.load(SB + b_in, nmask_in, 1.0)
             prev_b = tl.where(tl.abs(prev_b) > 1e-14, prev_b, 1e-14)
             for k in tl.range(0, STEPS - 1, num_stages=1):
-                cur_b = tl.load(SB + b_in + (k + 1) * SBK, nmask, 1.0)
+                cur_b = tl.load(SB + b_in + (k + 1) * SBK, nmask_in, 1.0)
                 cur_b = tl.where(tl.abs(cur_b) > 1e-14, cur_b, 1e-14)
-                tl.store(SB_R + b_out + k * NB, prev_b / cur_b, nmask)
+                tl.store(SB_R + b_out + k * NB_PAD, prev_b / cur_b, nmask_out)
                 prev_b = cur_b
-            tl.store(SB_R + b_out + (STEPS - 1) * NB, prev_b, nmask)
+            tl.store(SB_R + b_out + (STEPS - 1) * NB_PAD, prev_b, nmask_out)
 
 
 @triton.jit
@@ -453,27 +469,32 @@ def _grouped_fp8_256_consumer(
     BN: tl.constexpr,
     M_GRP: tl.constexpr,
     N_GRP: tl.constexpr,
+    M_FAST: tl.constexpr,
+    N_SQUADS: tl.constexpr,
+    N_TAIL: tl.constexpr,
     INT64_C: tl.constexpr,
     MMA_LAYOUT: tl.constexpr,
     ROW_LAYOUT: tl.constexpr,
 ):
     pid = tl.program_id(0)
-    squad = _tid_x(pid) // 128
-    if squad == 3:
-        tle.gpu.barrier_arrive(issue_turn[0], phaseIdx=0)
+    if N_SQUADS > 1:
+        squad = _tid_x(pid) // 128
+        if squad == N_SQUADS - 1:
+            tle.gpu.barrier_arrive(issue_turn[0], phaseIdx=0)
     num_m = tl.load(Tasks + TILES)
-    total = num_m * (N // BN)
+    columns: tl.constexpr = tl.cdiv(N, BN)
+    total = num_m * columns
     steps: tl.constexpr = K // 128
-    nb: tl.constexpr = N // 128
+    nb_pad: tl.constexpr = columns * 2
     k_idx = 0
 
     for task in tl.range(pid, total, PROGRAMS, num_stages=1):
         pm, pn, expert = _grouped_fp8_256_decode(
-            Tasks, task, num_m, N, BN, M_GRP, N_GRP
+            Tasks, task, num_m, N, BN, M_GRP, N_GRP, M_FAST
         )
         tme_pm0 = tl.minimum(pm, M - BM)
         sa_rows = tme_pm0 + tle.gpu.set_layout(tl.arange(0, BM), ROW_LAYOUT)
-        sb_base = expert * steps * nb + pn * 2
+        sb_base = expert * steps * nb_pad + pn * 2
         zero_acc = tle.gpu.set_layout(
             tl.zeros((BM, 128), dtype=tl.float32), MMA_LAYOUT
         )
@@ -491,7 +512,8 @@ def _grouped_fp8_256_consumer(
             acc1 = acc1 * (r_row * r_w1)[:, None]
             seq = (k_idx + kb) & 0x7FFFFFFF
             ready = reader.wait(seq)
-            tle.gpu.barrier_wait(issue_turn[squad], phaseIdx=seq & 1)
+            if N_SQUADS > 1:
+                tle.gpu.barrier_wait(issue_turn[squad], phaseIdx=seq & 1)
             p0 = tle.gpu.wgmma(
                 ready.slot.a,
                 ready.slot.b.subslice(0, 128, dim=0),
@@ -504,10 +526,13 @@ def _grouped_fp8_256_consumer(
                 acc1,
                 trans_b=True,
             )
-            tle.gpu.barrier_arrive(issue_turn[(squad + 1) % 4], phaseIdx=seq & 1)
+            if N_SQUADS > 1:
+                tle.gpu.barrier_arrive(
+                    issue_turn[(squad + 1) % N_SQUADS], phaseIdx=seq & 1
+                )
             r_row = tl.load(SA_R + kb * M + sa_rows)
-            r_w0 = tl.load(SB_R + (sb_base + kb * nb))
-            r_w1 = tl.load(SB_R + (sb_base + kb * nb + 1))
+            r_w0 = tl.load(SB_R + (sb_base + kb * nb_pad))
+            r_w1 = tl.load(SB_R + (sb_base + kb * nb_pad + 1))
             acc0 = tle.gpu.wgmma_wait(0, p0)
             acc1 = tle.gpu.wgmma_wait(0, p1)
             reader.release(seq)
@@ -515,7 +540,7 @@ def _grouped_fp8_256_consumer(
 
         # Re-decode task metadata here to keep live registers minimal across K.
         pm_e, pn_e, exp_e = _grouped_fp8_256_decode(
-            Tasks, task, num_m, N, BN, M_GRP, N_GRP
+            Tasks, task, num_m, N, BN, M_GRP, N_GRP, M_FAST
         )
         tme_pm_e = tl.minimum(pm_e, M - BM)
         rows_out = tme_pm_e + tle.gpu.set_layout(tl.arange(0, BM), ROW_LAYOUT)
@@ -535,7 +560,15 @@ def _grouped_fp8_256_consumer(
         res0 = (acc0 * (r_row * r_w0)[:, None]).to(tl.bfloat16)
         res1 = (acc1 * (r_row * r_w1)[:, None]).to(tl.bfloat16)
         tl.store(base_c, res0, valid[:, None], eviction_policy="evict_first")
-        tl.store(base_c + 128, res1, valid[:, None], eviction_policy="evict_first")
+        if N_TAIL:
+            tl.store(
+                base_c + 128,
+                res1,
+                valid[:, None] & (pn_e * BN + 128 < N),
+                eviction_policy="evict_first",
+            )
+        else:
+            tl.store(base_c + 128, res1, valid[:, None], eviction_policy="evict_first")
 
 
 @libentry()
@@ -557,7 +590,10 @@ def grouped_fp8_256_kernel(
     BN: tl.constexpr,
     M_GRP: tl.constexpr,
     N_GRP: tl.constexpr,
+    M_FAST: tl.constexpr,
     STAGES: tl.constexpr,
+    N_SQUADS: tl.constexpr,
+    N_TAIL: tl.constexpr,
     INT64_C: tl.constexpr,
     MMA_LAYOUT: tl.constexpr,
     ROW_LAYOUT: tl.constexpr,
@@ -570,7 +606,9 @@ def grouped_fp8_256_kernel(
         (STAGES, BN, 128), B.dtype, scope=tle.gpu.smem, nv_mma_shared_layout=True
     )
     pipe = tle.pipe(capacity=STAGES, scope="cta", name="ab", a=aa, b=bb)
-    issue_turn = tle.gpu.alloc_barriers(4, arrive_count=4, init=tle.gpu.PENDING)
+    issue_turn = tle.gpu.alloc_barriers(
+        N_SQUADS if N_SQUADS > 1 else 1, arrive_count=4, init=tle.gpu.PENDING
+    )
     tle.gpu.warp_specialize(
         [
             (
@@ -592,6 +630,9 @@ def grouped_fp8_256_kernel(
                     BN,
                     M_GRP,
                     N_GRP,
+                    M_FAST,
+                    N_SQUADS,
+                    N_TAIL,
                     INT64_C,
                     MMA_LAYOUT,
                     ROW_LAYOUT,
@@ -613,6 +654,7 @@ def grouped_fp8_256_kernel(
                     BN,
                     M_GRP,
                     N_GRP,
+                    M_FAST,
                 ),
             ),
         ],
@@ -1192,23 +1234,43 @@ def grouped_gemm_w8a8_fp8(
             return
         steps = k // 128
         nb = n // 128
+        columns_256 = triton.cdiv(n, 256)
+        nb_pad = columns_256 * 2
         sa_span = sa.stride(0) * m + sa.stride(1) * steps
         sb_span = sb.stride(0) * experts + sb.stride(1) * nb + sb.stride(2) * steps
-        large_256 = (
+        sqmma_eligible = (
             LARGE_M_256_ON
-            and m >= 256
-            and m <= 65536
-            and m >= experts * 512
-            and n % 256 == 0
             and k >= 256
-            and m * steps < 2**31
+            and n >= 256
+            and n % 128 == 0
+            and m <= 0xFFFFF
+            and experts <= 2048
+            and min(sa.stride()) >= 0
+            and min(sb.stride()) >= 0
+            and m * steps * 4 < 2**31
             and experts * n < 2**31
-            and experts * nb * steps < 2**31
-            and sa_span < 2**31
-            and sb_span < 2**31
+            and experts * nb_pad * steps * 4 < 2**31
+            and sa_span * 4 < 2**31
+            and sb_span * 4 < 2**31
         )
+        sqmma_bm = 0
+        if sqmma_eligible:
+            mean_rows = triton.cdiv(m, experts)
+            if mean_rows < 64 and m >= 64:
+                sqmma_bm = 64
+            elif mean_rows < 200:
+                if (n % 256 != 0 or k % 256 != 0 or k == 256) and m >= 128:
+                    sqmma_bm = 128
+            elif m >= 256:
+                if n == 256 and k % 256 == 0 and mean_rows <= 512:
+                    sqmma_bm = 0
+                elif k == 256 and 0 < mean_rows % 256 <= 144 and mean_rows < 512:
+                    sqmma_bm = 128
+                else:
+                    sqmma_bm = 256
+        use_sqmma = sqmma_bm > 0
         pair_m = (
-            not large_256
+            not use_sqmma
             and k_blocks == 2
             and m >= experts * 1024
             and n == 4096
@@ -1216,8 +1278,8 @@ def grouped_gemm_w8a8_fp8(
             and sa.is_contiguous()
             and sb.is_contiguous()
         )
-        if large_256:
-            bm, bn, k_blocks = 256, 256, 1
+        if use_sqmma:
+            bm, bn, k_blocks = sqmma_bm, 256, 1
         a_desc = TensorDescriptor(
             a, list(a.shape), list(a.stride()), [bm, 128 * k_blocks]
         )
@@ -1227,10 +1289,10 @@ def grouped_gemm_w8a8_fp8(
         )
         tiles = min(m, triton.cdiv(m, bm) + experts - 1)
         tasks = torch.empty((tiles + 1,), dtype=torch.int32, device=a.device)
-        if large_256:
+        if use_sqmma:
             sa_r = torch.empty((steps, m), dtype=torch.float32, device=a.device)
             sb_r = torch.empty(
-                (experts, steps, nb), dtype=torch.float32, device=a.device
+                (experts, steps, nb_pad), dtype=torch.float32, device=a.device
             )
             bm_prep = 128
             sa_ctas = triton.cdiv(m, bm_prep)
@@ -1248,6 +1310,7 @@ def grouped_gemm_w8a8_fp8(
                 BM_TASK=bm,
                 BLOCK_E=triton.next_power_of_2(experts),
                 NB=nb,
+                NB_PAD=nb_pad,
                 STEPS=steps,
                 SAM=sa.stride(0),
                 SAK=sa.stride(1),
@@ -1261,11 +1324,35 @@ def grouped_gemm_w8a8_fp8(
             num_sms = torch_device_fn.get_device_properties(
                 a.device
             ).multi_processor_count
-            columns = n // bn
-            programs = min(num_sms, tiles * columns)
-            n_grp = 4 if columns % 4 == 0 else (2 if columns % 2 == 0 else 1)
-            mma_layout = MusaSqmmaEncoding([3, 1], [16, 1], [64, 128, 128])
+            programs = min(num_sms, tiles * columns_256)
+            cw = bm // 16
+            n_squads = cw // 4
+            stages = 3 if bm == 256 else 4
+            tiles_per_e = max(1, triton.cdiv(m, experts * bm))
+            if bm < 256:
+                m_grp = min(4, tiles_per_e)
+                n_grp = 1
+                m_fast = True
+            elif tiles_per_e <= 2 or (
+                tiles_per_e <= 4 and columns_256 % 4 != 0 and columns_256 <= 9
+            ):
+                m_grp = tiles_per_e
+                n_grp = 1
+                m_fast = True
+            else:
+                m_grp = 16 if (k <= 2048 and tiles_per_e >= 16) else 8
+                if columns_256 % 4 == 0:
+                    n_grp = 4
+                elif columns_256 % 3 == 0:
+                    n_grp = 3
+                elif columns_256 % 2 == 0:
+                    n_grp = 2
+                else:
+                    n_grp = min(4, columns_256)
+                m_fast = False
+            mma_layout = MusaSqmmaEncoding([3, 1], [cw, 1], [64, 128, 128])
             row_layout = tle.gpu.SlicedEncoding(1, mma_layout)
+            ext_libs = {"extern_libs": _get_tid_extern_libs()} if n_squads > 1 else {}
             grouped_fp8_256_kernel[(programs,)](
                 a_desc,
                 b_desc,
@@ -1281,20 +1368,23 @@ def grouped_gemm_w8a8_fp8(
                 K=k,
                 BM=bm,
                 BN=bn,
-                M_GRP=8,
+                M_GRP=m_grp,
                 N_GRP=n_grp,
-                STAGES=3,
-                INT64_C=m * n >= 2**31,
+                M_FAST=m_fast,
+                STAGES=stages,
+                N_SQUADS=n_squads,
+                N_TAIL=(n % 256 != 0),
+                INT64_C=(m * n * 2 >= 2**31),
                 MMA_LAYOUT=mma_layout,
                 ROW_LAYOUT=row_layout,
                 PW=PRODUCER_WARPS,
-                num_warps=LARGE_M_CONSUMER_WARPS,
+                num_warps=cw,
                 num_stages=1,
                 enable_backend_opt=True,
                 sqmma_descriptor_abi="native_mp31_sg16",
                 tme_issue_warp=True,
                 llc_options=LARGE_M_LLC_OPTIONS,
-                extern_libs=_get_tid_extern_libs(),
+                **ext_libs,
             )
             return
         grouped_fp8_tasks[(experts,)](

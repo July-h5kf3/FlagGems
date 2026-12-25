@@ -467,6 +467,16 @@ def test_grouped_gemm_w8a8_fp8_odd_tile_pair(
         ([769, 255], 512, 512, True, False),
         # Zero and signed block scales with scale_factor=100 (tests pre-rescale stability)
         ([769, 255], 512, 512, False, True),
+        # Low-M/E BM=64 path with N_TAIL (N=384), odd K=384, and empty experts
+        ([1, 0, 17, 0, 35, 11] + [1] * 26, 384, 384, False, False),
+        # Mid-M/E BM=128 path with N_TAIL (N=384) and odd K=384
+        ([127, 1, 255, 129, 0, 128, 256, 128], 384, 384, False, False),
+        # BM=256 path with N_TAIL (N=384), M_FAST, and single-row final expert
+        ([1022, 1], 384, 256, False, False),
+        # Odd N//256 columns (N=768, 3 cols) with odd K=384
+        ([512, 512], 768, 384, False, False),
+        # M > 65536 (exercises 20+12 bit task packing beyond 16-bit row offsets)
+        ([32769, 32831], 384, 256, False, False),
     ],
 )
 def test_grouped_gemm_w8a8_fp8_large_m_edges(
