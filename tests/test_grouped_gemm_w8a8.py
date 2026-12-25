@@ -434,6 +434,66 @@ def test_grouped_gemm_w8a8_fp8_partial_n_tile(
     assert_grouped_gemm_result(args, lengths, block_scaled=True, storage=storage)
 
 
+@pytest.mark.grouped_gemm_w8a8
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "mthreads" or not BLOCK_SCALED_FP8,
+    reason="requires MThreads block-scaled FP8 grouped GEMM",
+)
+def test_grouped_gemm_w8a8_fp8_odd_tile_pair(
+    grouped_gemm_operator, grouped_gemm_inputs
+):
+    # Unaligned M-tile starts. The last expert owns just one row in a clamped tile.
+    lengths = [2047, 1]
+    args, storage = grouped_gemm_inputs(lengths, 4096, 6144)
+    grouped_gemm_operator(*args)
+    assert_grouped_gemm_result(
+        args, lengths, block_scaled=True, storage=storage, relative=True
+    )
+
+
+@pytest.mark.grouped_gemm_w8a8
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "mthreads" or not BLOCK_SCALED_FP8,
+    reason="requires MThreads block-scaled FP8 grouped GEMM",
+)
+@pytest.mark.parametrize(
+    "lengths,n,k,strided,zero_scales",
+    [
+        # Odd M, odd K//128=3 (tests ordered-issue phase parity across tasks), N%1024!=0
+        ([1025, 0, 513], 768, 384, False, False),
+        # Total tiles < SM count (exercises idle CTA exit in persistent 256x256 kernel)
+        ([1024, 0], 256, 384, False, False),
+        # Strided (column-major) block scales through fused ratio-prep path
+        ([769, 255], 512, 512, True, False),
+        # Zero and signed block scales with scale_factor=100 (tests pre-rescale stability)
+        ([769, 255], 512, 512, False, True),
+    ],
+)
+def test_grouped_gemm_w8a8_fp8_large_m_edges(
+    grouped_gemm_operator, grouped_gemm_inputs, lengths, n, k, strided, zero_scales
+):
+    args, storage = grouped_gemm_inputs(
+        lengths, n, k, strided=strided, scale_factor=100.0 if zero_scales else 1.0
+    )
+    if zero_scales:
+        # Exercise zero activation scales, zero weight scales, simultaneous zeros, and signs.
+        args[1][::3, 1] = 0.0
+        args[1][::5, :] *= -1.0
+        args[3][0, 0, 1] = 0.0
+        args[3][1, :, 2] = 0.0
+        args[3][:, 1, 0] *= -1.0
+    grouped_gemm_operator(*args)
+    assert_grouped_gemm_result(
+        args,
+        lengths,
+        block_scaled=True,
+        storage=storage,
+        scale_factor=100.0 if zero_scales else 1.0,
+        normalize=zero_scales,
+        relative=not zero_scales,
+    )
+
+
 @pytest.mark.skipif(
     flag_gems.vendor_name not in ("ascend", "enflame", "thead")
     or "grouped_gemm_w8a8" not in vars(flag_gems),
