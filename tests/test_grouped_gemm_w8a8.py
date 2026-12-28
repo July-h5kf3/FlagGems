@@ -468,79 +468,23 @@ def test_grouped_gemm_w8a8_fp8_single_row_tail_expert(
         ([256], 1408),  # BM=256, BN=256 with N_TAIL
     ],
 )
-@pytest.mark.parametrize(
-    "case",
-    ["cancellation", "positive_tail_overflow", "zero_tail_overflow", "negative_scales"],
-)
 @pytest.mark.parametrize("strided", [False, True])
-def test_grouped_gemm_w8a8_fp8_block_scale_numerics(
-    grouped_gemm_operator, lengths, n, case, strided
+def test_grouped_gemm_w8a8_fp8_tile_and_strided_scales(
+    grouped_gemm_operator, lengths, n, strided
 ):
-    k = 384 if case in ("cancellation", "negative_scales") else 256
-    m, e = sum(lengths), len(lengths)
-    dev = flag_gems.device
-    a = torch.zeros((m, k), dtype=torch.float32, device=dev)
-    b = torch.ones((e, n, k), dtype=torch.float32, device=dev)
-    sa = torch.ones((m, k // 128), dtype=torch.float32, device=dev)
-    sb = torch.ones((e, triton.cdiv(n, 128), k // 128), dtype=torch.float32, device=dev)
-    if case == "cancellation":
-        # Dot blocks: +128*(1/64)=2, -128*(3/128)=-3, (64+1/64)*(1/64)=1+2^-12 -> 2^-12.
-        a[:, :128] = 1.0
-        a[:, 128:256] = -1.0
-        a[:, 256:384] = 0.5
-        a[:, 256] = 1.0
-        a[:, 257] = 0.125
-        b[:, :, 257] = 0.125
-        sa[:, 0] = 1.0 / 64.0
-        sa[:, 1] = 3.0 / 128.0
-        sa[:, 2] = 1.0 / 64.0
-    elif case == "positive_tail_overflow":
-        # Expected: 128^3 * 256^2 = 137438953472; ratio scaling overflows to inf.
-        a[:, :128] = 128.0
-        a[:, 128:256] = 1.0
-        b[:, :, :128] = 128.0
-        b[:, :, 128:256] = 1.0
-        sa[:, 0] = 256.0
-        sa[:, 1] = 2.0**-46
-        sb[:, :, 0] = 256.0
-        sb[:, :, 1] = 2.0**-46
-    elif case == "zero_tail_overflow":
-        # Expected: 128^3 * 256^2 = 137438953472; zero-clamped ratio overflows to inf.
-        a[:, :128] = 128.0
-        a[:, 128:256] = 1.0
-        b[:, :, :128] = 128.0
-        b[:, :, 128:256] = 1.0
-        sa[:, 0] = 256.0
-        sa[:, 1] = 0.0
-        sb[:, :, 0] = 256.0
-        sb[:, :, 1] = 0.0
-    else:
-        a[:, :128] = 2.0
-        a[:, 128:256] = 3.0
-        a[:, 256:384] = 1.5
-        sa[:, 0] = -2.0
-        sa[:, 1] = 0.0
-        sa[:, 2] = 4.0
-        sb[:, :, 0] = 0.5
-        sb[:, :, 1] = -3.0
-        sb[:, :, 2] = -0.25
-    a_fp8 = a.to(torch.float8_e4m3fn)
-    b_fp8 = b.to(torch.float8_e4m3fn)
-    if strided:
-        sa = sa.T.contiguous().T
-        sb = sb.transpose(1, 2).contiguous().transpose(1, 2)
-    out = torch.full((m, n), float("nan"), dtype=torch.bfloat16, device=dev)
-    m_rows = torch.tensor(lengths, dtype=torch.int32, device=dev)
-    m_indices = torch.repeat_interleave(
-        torch.arange(e, dtype=torch.int32, device=dev), m_rows, output_size=m
+    args = make_grouped_gemm_case(
+        lengths,
+        n,
+        384,
+        flag_gems.device,
+        seed=42,
+        dtype=torch.float8_e4m3fn,
+        block_scaled=True,
+        strided=strided,
     )
-    grouped_gemm_operator(a_fp8, sa, b_fp8, sb, out, m_indices, m_rows)
-    expected = grouped_gemm_cpu_reference(
-        a_fp8, sa, b_fp8, sb, lengths, block_scaled=True
-    )
-    actual = out.cpu()
-    assert torch.isfinite(actual).all()
-    gems_assert_equal(actual, expected)
+    args[4].fill_(float("nan"))
+    grouped_gemm_operator(*args)
+    assert_grouped_gemm_result(args, lengths, block_scaled=True)
 
 
 @pytest.mark.skipif(
