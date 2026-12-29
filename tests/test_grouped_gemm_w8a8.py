@@ -434,6 +434,59 @@ def test_grouped_gemm_w8a8_fp8_partial_n_tile(
     assert_grouped_gemm_result(args, lengths, block_scaled=True, storage=storage)
 
 
+@pytest.mark.grouped_gemm_w8a8
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "mthreads" or not BLOCK_SCALED_FP8,
+    reason="requires MThreads block-scaled FP8 grouped GEMM",
+)
+def test_grouped_gemm_w8a8_fp8_single_row_tail_expert(
+    grouped_gemm_operator, grouped_gemm_inputs
+):
+    # The last expert owns just one row in a tile shared with its neighbor.
+    lengths = [2047, 1]
+    args, storage = grouped_gemm_inputs(lengths, 4096, 6144)
+    grouped_gemm_operator(*args)
+    assert_grouped_gemm_result(
+        args, lengths, block_scaled=True, storage=storage, relative=True
+    )
+
+
+@pytest.mark.grouped_gemm_w8a8
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "mthreads" or not BLOCK_SCALED_FP8,
+    reason="requires MThreads block-scaled FP8 grouped GEMM",
+)
+@pytest.mark.parametrize(
+    "lengths,n",
+    [
+        ([32, 32], 512),  # BM=64, BN=256
+        ([128, 128], 512),  # BM=128, BN=256
+        ([128, 128], 384),  # BM=128, BN=128
+        ([256], 1024),  # BM=256, BN=256
+        ([256], 384),  # BM=256, BN=128
+        ([256], 1152),  # BM=256, BN=192
+        ([256], 1408),  # BM=256, BN=256 with N_TAIL
+    ],
+)
+@pytest.mark.parametrize("strided", [False, True])
+def test_grouped_gemm_w8a8_fp8_tile_and_strided_scales(
+    grouped_gemm_operator, lengths, n, strided
+):
+    args = make_grouped_gemm_case(
+        lengths,
+        n,
+        384,
+        flag_gems.device,
+        seed=42,
+        dtype=torch.float8_e4m3fn,
+        block_scaled=True,
+        strided=strided,
+    )
+    args[4].fill_(float("nan"))
+    grouped_gemm_operator(*args)
+    assert_grouped_gemm_result(args, lengths, block_scaled=True)
+
+
 @pytest.mark.skipif(
     flag_gems.vendor_name not in ("ascend", "enflame", "thead")
     or "grouped_gemm_w8a8" not in vars(flag_gems),
